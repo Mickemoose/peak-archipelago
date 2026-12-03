@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Threading.Tasks;
 using Archipelago.MultiClient.Net;
 using Archipelago.MultiClient.Net.Packets;
 using BepInEx.Logging;
@@ -518,9 +519,25 @@ namespace Peak.AP
                     Data = trapLinkData
                 };
 
-                _session.Socket.SendPacket(bouncePacket);
-                _log.LogInfo($"[PeakPelago] Sent Trap Link: '{standardizedTrapName}' (from '{peakTrapName}')");
-                _notifications.ShowTrapLinkNotification($"TrapLink: sent {standardizedTrapName}");
+                var session = _session;
+                var plugin = PeakArchipelagoPlugin._instance;
+                Task.Run(() =>
+                {
+                    try
+                    {
+                        session.Socket.SendPacket(bouncePacket);
+                        plugin.EnqueueMainThread(() =>
+                        {
+                            if (_session != session) return;
+                            _log.LogInfo($"[PeakPelago] Sent Trap Link: '{standardizedTrapName}' (from '{peakTrapName}')");
+                            _notifications.ShowTrapLinkNotification($"TrapLink: sent {standardizedTrapName}");
+                        });
+                    }
+                    catch (Exception ex)
+                    {
+                        _log.LogError($"[PeakPelago] Failed to send Trap Link: {ex.Message}");
+                    }
+                });
             }
             catch (Exception ex)
             {

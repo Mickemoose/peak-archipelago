@@ -23,6 +23,7 @@ namespace Peak.AP
         public float LastStateSave => _lastStateSave;
         public float SaveInterval => STATE_SAVE_INTERVAL;
         public bool IsSaving => _isSaving;
+        public bool HasSessionId => !string.IsNullOrEmpty(_lastApSessionUuid);
         
         public string StateFilePath
         {
@@ -100,9 +101,9 @@ namespace Peak.AP
                         var parts = line.Trim().Split(',');
                         if (parts.Length >= 3)
                         {
-                            d.GoalSoulFreed = parts[0] == "1";
-                            d.GoalIdolDunked = parts[1] == "1";
-                            d.GoalAscentReached = parts[2] == "1";
+                            d.GoalSoulFreed = d.GoalSoulFreed || parts[0] == "1";
+                            d.GoalIdolDunked = d.GoalIdolDunked || parts[1] == "1";
+                            d.GoalAscentReached = d.GoalAscentReached || parts[2] == "1";
                             _log.LogDebug($"[PeakPelago] Loaded goal progress: soul={d.GoalSoulFreed}, idol={d.GoalIdolDunked}, ascent={d.GoalAscentReached}");
                         }
                     })

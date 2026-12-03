@@ -201,7 +201,7 @@ The Python world code follows Archipelago's world API:
 
 ## Version
 
-Current Version: **0.6.2**
+Current Version: **0.6.3**
 
 ## Links
 

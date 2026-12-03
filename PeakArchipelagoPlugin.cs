@@ -23,11 +23,12 @@ using Zorro.Core;
 using static CharacterAfflictions;
 using System.Collections.Concurrent;
 using System.Threading;
+using System.Threading.Tasks;
 using UnityEngine.UI;
 
 namespace Peak.AP
 {
-    [BepInPlugin("com.mickemoose.peak.ap", "Peak Archipelago", "0.6.2")]
+    [BepInPlugin("com.mickemoose.peak.ap", "Peak Archipelago", "0.6.3")]
     public class PeakArchipelagoPlugin : BaseUnityPlugin, IInRoomCallbacks
     {
         // ===== BepInEx / logging =====
@@ -73,6 +74,9 @@ namespace Peak.AP
         public bool IsReconnecting => _wantReconnect;
         public int OfflineCheckCount => _stateData.OfflineChecks.Count;
         private bool _wasConnected = false;
+        private ArchipelagoSession _sendingLocationChecksFor;
+        private float _retryLocationChecksAt;
+        private HashSet<long> _slotLocationIds = new();
 
         // ===== Archipelago Item Receiving Debug =====
         private int _itemsReceivedFromAP = 0;
@@ -99,7 +103,12 @@ namespace Peak.AP
         private bool _wasInLevel = false;
 
         // ===== Ascent Management =====
-        private int _originalMaxAscent = 0;
+        private const string AscentLimitProperty = "PeakPelago_MaxAscent";
+        private const string ApCheckpointSuffix = ".peakpelago";
+        private int _slotAscentLimit = -1;
+        private RunManager _apAscentRun;
+        private int _runAscentLimit;
+        private bool _continueApCheckpoint;
         public static bool RunEnded;
         private bool _goalNeedsAscent = true;
         private bool _goalNeedsBadges = false;
@@ -248,8 +257,6 @@ namespace Peak.AP
                 _notifications.SetPhotonView(_photonView);
                 // Hide existing badges after a short delay to let the game initialize
                 Invoke(nameof(HideExistingBadges), 1f);
-                // Store original ascent level
-                Invoke(nameof(StoreOriginalAscent), 1f);
                 _status = "Ready";
                 PhotonNetwork.AddCallbackTarget(this);
                 _log.LogInfo("[PeakPelago] Plugin ready.");
@@ -716,6 +723,12 @@ namespace Peak.AP
         }
 
         [PunRPC]
+        private void RPC_SpawnExpandingAntiSphere(float x, float y, float z, float lifetime)
+        {
+            AntiSphereEffect.SpawnExpandingAntiSphereAt(_log, new Vector3(x, y, z), lifetime);
+        }
+
+        [PunRPC]
         private void RPC_SendRingLink(int amount)
         {
             if (PhotonNetwork.IsMasterClient && _ringLinkService != null)
@@ -987,7 +1000,7 @@ namespace Peak.AP
                     {
                         try
                         {
-                            character.WarpPlayerRPC(checkpointPos, true);
+                            character.photonView.RPC(nameof(Character.WarpPlayerRPC), RpcTarget.All, checkpointPos, true);
                             
                         }
                         catch (Exception ex)
@@ -1183,26 +1196,84 @@ namespace Peak.AP
 
         // ===== Ascent Management Methods =====
 
-        private void StoreOriginalAscent()
+        private int GetLobbyAscentLimit()
         {
-            try
-            {
-                var achievementManager = GetAchievementManager();
-                if (achievementManager != null)
-                {
-                    var getMaxAscentMethod = achievementManager.GetType().GetMethod("GetMaxAscent");
-                    if (getMaxAscentMethod != null)
-                    {
-                        _originalMaxAscent = (int)getMaxAscentMethod.Invoke(achievementManager, null);
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                _log.LogError("[PeakPelago] Failed to store original ascent: " + ex.Message);
-            }
+            var host = PhotonNetwork.MasterClient;
+            if (host == null || host.IsLocal) return _slotAscentLimit;
+            return host.CustomProperties.TryGetValue(AscentLimitProperty, out var value) && value is int limit
+                ? Mathf.Clamp(limit, -1, 8) : -1;
         }
 
+        private int GetApAscentLimit()
+        {
+            int limit = GetLobbyAscentLimit();
+            if (limit < 0 && _apAscentRun != null && _apAscentRun == RunManager.Instance)
+                return _runAscentLimit;
+            return limit;
+        }
+
+        private void SetSlotAscentLimit(int limit)
+        {
+            if (_slotAscentLimit == limit) return;
+            _slotAscentLimit = limit;
+            RefreshAscentContext();
+        }
+
+        private void RefreshAscentContext()
+        {
+            int limit = GetLobbyAscentLimit();
+            bool inClimb = GameHandler.IsInGameplayScene;
+            if (inClimb && RunManager.Instance != null)
+            {
+                if (limit < 0 && _apAscentRun != RunManager.Instance && _continueApCheckpoint && global::Peak.Quicksave.ShouldUseSaveData)
+                    limit = ReadCheckpointAscentLimit();
+                if (limit >= 0)
+                {
+                    _apAscentRun = RunManager.Instance;
+                    _runAscentLimit = limit;
+                }
+                else if (_apAscentRun == RunManager.Instance)
+                {
+                    limit = _runAscentLimit;
+                }
+            }
+
+            var player = PhotonNetwork.LocalPlayer;
+            if (player != null && (!PhotonNetwork.InRoom || player.IsMasterClient))
+            {
+                bool hasLimit = player.CustomProperties.TryGetValue(AscentLimitProperty, out var published);
+                if (hasLimit ? !Equals(published, limit) : limit >= 0)
+                    player.SetCustomProperties(new Hashtable { [AscentLimitProperty] = limit });
+            }
+
+            if (inClimb) return;
+            var pass = GUIManager.instance != null ? GUIManager.instance.boardingPass : null;
+            if (pass == null) return;
+            var achievements = Singleton<AchievementManager>.Instance;
+            if (achievements == null) return;
+            pass.ascentIndex = Mathf.Min(pass.ascentIndex, achievements.GetMaxAscent());
+            if (pass.isOpen) pass.UpdateAscent();
+        }
+
+        private int ReadCheckpointAscentLimit()
+        {
+            var saved = global::Peak.Quicksave.SavedRun;
+            try
+            {
+                string path = global::Peak.Quicksave.SavePath + ".ascent";
+                if (File.Exists(path))
+                {
+                    string[] values = File.ReadAllLines(path);
+                    if (values.Length == 2 && values[0] == saved.runId && int.TryParse(values[1], out int limit))
+                        return Mathf.Clamp(limit, 0, 8);
+                }
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+            {
+                _log.LogWarning("[PeakPelago] Couldn't read the AP checkpoint's ascent limit: " + ex.Message);
+            }
+            return Mathf.Clamp(saved.ascent, 0, 8);
+        }
 
         // ===== Badge Achievement Mapping =====
 
@@ -1400,29 +1471,18 @@ namespace Peak.AP
                         return;
                     }
 
-                    // If connected, report immediately
-                    if (_session != null && _session.Socket != null && _session.Socket.Connected)
+                    bool connected = _status == "Connected" && _session?.Socket.Connected == true;
+                    if (!connected || _slotLocationIds.Contains(id))
                     {
-                        try
-                        {
-                            _session.Locations.CompleteLocationChecks([id]);
-                            _stateData.ReportedChecks.Add(id);
-                            
-                            BroadcastCheckCompleted(locationName, id);
-                            _stateManager.StateDirty = true;
-                        }
-                        catch (Exception ex)
-                        {
-                            _log.LogWarning($"[PeakPelago] Failed to report check '{locationName}', queueing for reconnect: {ex.Message}");
-                            _stateData.OfflineChecks.Add(id);
-                            SaveOfflineChecks();
-                        }
-                    }
-                    else
-                    {
-                        // Not connected - queue for later
-                        _stateData.OfflineChecks.Add(id);
+                        if (!_stateData.OfflineChecks.Add(id)) return;
                         SaveOfflineChecks();
+                        _retryLocationChecksAt = 0f;
+                    }
+                    if (connected)
+                    {
+                        _stateData.ReportedChecks.Add(id);
+                        _stateManager.StateDirty = true;
+                        BroadcastCheckCompleted(locationName, id);
                     }
                 }
                 catch (Exception ex)
@@ -1527,6 +1587,12 @@ namespace Peak.AP
             if (achievementType == ACHIEVEMENTTYPE.TwentyFourKaratBadge && !_stateData.GoalIdolDunked)
             {
                 _stateData.GoalIdolDunked = true;
+                SaveState();
+            }
+
+            if (achievementType == ACHIEVEMENTTYPE.RuleZeroBadge && !_stateData.GoalSoulFreed)
+            {
+                _stateData.GoalSoulFreed = true;
                 SaveState();
             }
 
@@ -1929,6 +1995,7 @@ namespace Peak.AP
                     Character.localCharacter != null ? Character.localCharacter.Center : Vector3.zero,
                     -1f, 0.50f, 0f, sendToAll: true) },
                 { "Anti-Sphere", () => AntiSphereEffect.SpawnAntiSphereOnPlayer(_log, _photonView) },
+                { "Expanding Anti-Sphere", () => AntiSphereEffect.SpawnExpandingAntiSphereOnPlayer(_log, _photonView) },
 
                 // Trap Items
                 { "Spawn Bee Swarm", () => BeeSwarmTrapEffect.ApplyBeeSwarmTrap(_log) },
@@ -2268,7 +2335,7 @@ namespace Peak.AP
         }
 
         [PunRPC]
-        private void SwapTrapWarpRPC(int targetActorNumber, float posX, float posY, float posZ)
+        private void SwapTrapWarpRPC(int targetActorNumber, float posX, float posY, float posZ, PhotonMessageInfo info)
         {
             try
             {
@@ -2291,7 +2358,7 @@ namespace Peak.AP
                 Vector3 targetPosition = new Vector3(posX, posY, posZ);
                 
                 
-                Character.localCharacter.WarpPlayerRPC(targetPosition, true);
+                Character.localCharacter.WarpPlayerRPC(targetPosition, true, info);
                 
                 
             }
@@ -2363,6 +2430,8 @@ namespace Peak.AP
         {
             try
             {
+                if (mode == UnityEngine.SceneManagement.LoadSceneMode.Single)
+                    RefreshAscentContext();
                 FakeAmuletGatePatch.ResetForScene();
                 ScoutStatueGemGatePatch.ResetForScene();
                 StartCoroutine(ApplyFakeAmuletGatesDelayed());
@@ -3166,7 +3235,7 @@ namespace Peak.AP
         }
         private void RebuildAscentUnlocks()
         {
-            if (_session == null) return;
+            if (_session == null || _intentionalDisconnect) return;
 
             int progressiveAscentCount = _session.Items.AllItemsReceived.Count(item =>
             {
@@ -3181,6 +3250,7 @@ namespace Peak.AP
             {
                 _stateData.UnlockedAscents.Add(i);
             }
+            SetSlotAscentLimit(progressiveAscentCount);
         }
 
         private void UnlockAscent()
@@ -4107,13 +4177,11 @@ namespace Peak.AP
         {
             static void Prefix()
             {
-                if (_instance?._session?.Socket != null && _instance._session.Socket.Connected)
+                if (_instance != null && (_instance._slotAscentLimit >= 0 || _instance._isConnecting ||
+                    _instance._wantReconnect || _instance._session?.Socket.Connected == true))
                 {
                     _instance._log?.LogInfo("[PeakPelago] Disconnecting from Archipelago (quit to menu)");
-                    _instance._intentionalDisconnect = true;
-                    _instance.CancelReconnect();
-                    _instance._session.Socket.Disconnect();
-                    _instance._status = "Disconnected";
+                    _instance.Disconnect();
                 }
             }
         }
@@ -4154,6 +4222,7 @@ namespace Peak.AP
                     if (_instance == null) return;
 
                     _instance.ResetRunCounters();
+                    _instance.RefreshAscentContext();
 
                     if (_instance._staminaManager != null)
                     {
@@ -4554,6 +4623,15 @@ namespace Peak.AP
             }
         }
 
+        [HarmonyPatch(typeof(VersionString), "Start")]
+        private static class VersionStringStartPatch
+        {
+            private static void Postfix(VersionString __instance)
+            {
+                _instance?._ui?.SetupUI(__instance);
+            }
+        }
+
         [HarmonyPatch(typeof(AchievementManager), "IsAchievementUnlocked")]
         public static class AchievementManagerIsAchievementUnlockedPatch
         {
@@ -4570,7 +4648,8 @@ namespace Peak.AP
                         long locationId = _instance._session.Locations.GetLocationIdFromName("PEAK", locationName);
 
                         // Check if this location is checked in Archipelago
-                        bool isCheckedInAP = _instance._session.Locations.AllLocationsChecked.Contains(locationId);
+                        bool isCheckedInAP = (_instance._slotLocationIds.Contains(locationId) && _instance._stateData.ReportedChecks.Contains(locationId))
+                            || _instance._session.Locations.AllLocationsChecked.Contains(locationId);
                         
                         __result = isCheckedInAP;
                         return false;
@@ -4590,53 +4669,62 @@ namespace Peak.AP
         {
             static bool Prefix(ref int __result)
             {
+                int limit = _instance?.GetApAscentLimit() ?? -1;
+                if (limit < 0) return true;
+                __result = limit;
+                return false;
+            }
+        }
+
+        [HarmonyPatch(typeof(global::Peak.Quicksave), "SavePath", MethodType.Getter)]
+        private static class AscentCheckpointPathPatch
+        {
+            static void Postfix(ref string __result)
+            {
+                if (_instance == null) return;
+                string apPath = __result + ApCheckpointSuffix;
+                if (UnityEngine.SceneManagement.SceneManager.GetActiveScene().name == "Title")
+                {
+                    _instance._continueApCheckpoint = File.Exists(apPath) &&
+                        (!File.Exists(__result) || File.GetLastWriteTimeUtc(apPath) > File.GetLastWriteTimeUtc(__result));
+                    if (_instance._continueApCheckpoint) __result = apPath;
+                }
+                else if ((_instance._continueApCheckpoint && global::Peak.Quicksave.ShouldUseSaveData) || _instance.GetApAscentLimit() >= 0)
+                {
+                    __result = apPath;
+                }
+            }
+        }
+
+        [HarmonyPatch(typeof(global::Peak.Quicksave), nameof(global::Peak.Quicksave.SaveNow))]
+        private static class AscentCheckpointSavePatch
+        {
+            static void Postfix()
+            {
+                int limit = _instance?.GetApAscentLimit() ?? -1;
+                if (limit < 0 || RunManager.Instance == null) return;
                 try
                 {
-                    if (_instance == null || !_instance._badgesHidden) return true;
-
-                    if (_instance._stateData.UnlockedAscents.Count > 0)
-                    {
-                        // Sort ascents and find the highest consecutive ascent starting from 1
-                        var sortedAscents = _instance._stateData.UnlockedAscents.OrderBy(x => x).ToList();
-
-                        int maxConsecutiveAscent = 0;
-
-                        // Check for consecutive ascents starting from 1
-                        for (int i = 1; i <= 8; i++) // Ascents go from 1 to 8
-                        {
-                            if (sortedAscents.Contains(i))
-                            {
-                                maxConsecutiveAscent = i;
-                            }
-                            else
-                            {
-                                // If we don't have this ascent, we can't go higher
-                                break;
-                            }
-                        }
-
-                        __result = maxConsecutiveAscent;
-                        _instance._log.LogDebug("[PeakPelago] GetMaxAscent returning: " + __result + " (AP unlocked: " + string.Join(", ", sortedAscents) + ", consecutive up to: " + maxConsecutiveAscent + ")");
-                        return false; // Skip original method
-                    }
-                    else
-                    {
-                        // No ascents unlocked via AP yet, return 0 (only base ascent available)
-                        __result = 0;
-                        _instance._log.LogDebug("[PeakPelago] GetMaxAscent returning: 0 (no AP ascents unlocked)");
-                        return false; // Skip original method
-                    }
+                    File.WriteAllLines(global::Peak.Quicksave.SavePath + ".ascent",
+                        new[] { RunManager.Instance.RunId.ToString(), limit.ToString() });
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
                 {
-                    if (_instance != null)
-                    {
-                        _instance._log.LogError("[PeakPelago] GetMaxAscent patch error: " + ex.Message);
-                    }
+                    _instance._log.LogWarning("[PeakPelago] Couldn't save the AP checkpoint's ascent limit: " + ex.Message);
                 }
-
-                return true; // Allow normal processing
             }
+        }
+
+        [HarmonyPatch]
+        public static class NativeAscentProgressPatch
+        {
+            static IEnumerable<System.Reflection.MethodBase> TargetMethods()
+            {
+                yield return AccessTools.Method(typeof(AchievementManager), "TryCompleteAscent");
+                yield return AccessTools.Method(typeof(AchievementManager), "TestAscentAchievements");
+            }
+
+            static bool Prefix() => (_instance?.GetApAscentLimit() ?? -1) < 0;
         }
 
         [HarmonyPatch(typeof(RunSettings), "blockingAchievements", MethodType.Getter)]
@@ -4644,22 +4732,9 @@ namespace Peak.AP
         {
             static bool Prefix(ref bool __result)
             {
-                try
-                {
-                    if (_instance == null || !_instance._badgesHidden) return true;
-
-                    __result = false;
-                    return false;
-                }
-                catch (Exception ex)
-                {
-                    if (_instance != null)
-                    {
-                        _instance._log.LogError("[PeakPelago] blockingAchievements patch error: " + ex.Message);
-                    }
-                }
-
-                return true;
+                if ((_instance?.GetApAscentLimit() ?? -1) < 0) return true;
+                __result = false;
+                return false;
             }
         }
 
@@ -4724,13 +4799,15 @@ namespace Peak.AP
                 string host = cfgServer.Value;
                 string url = host.Contains(":") ? host : (host + ":" + cfgPort.Value);
 
-                _session = ArchipelagoSessionFactory.CreateSession(url);
+                var session = ArchipelagoSessionFactory.CreateSession(url);
+                _session = session;
 
                 // Log server messages to the BepInEx console
                 _session.MessageLog.OnMessageReceived += OnApMessage;
 
                 _session.Socket.SocketClosed += reason =>
                 {
+                    if (_session != null && !ReferenceEquals(_session, session)) return;
                     _log.LogWarning("[PeakPelago] Socket closed: " + reason);
                     _status = "Disconnected";
 
@@ -4742,6 +4819,7 @@ namespace Peak.AP
 
                     _mainThreadActions.Enqueue(() =>
                     {
+                        if (_intentionalDisconnect || (_session != null && !ReferenceEquals(_session, session))) return;
                         _wantReconnect = true;
                         _reconnectAttempts = 0;
                         _reconnectAttemptTime = Time.time + RECONNECT_DELAY;
@@ -4758,7 +4836,7 @@ namespace Peak.AP
                 {
                     try
                     {
-                        var result = _session.TryConnectAndLogin(
+                        var result = session.TryConnectAndLogin(
                             "PEAK",
                             slotName,
                             ItemsHandlingFlags.AllItems,
@@ -4818,6 +4896,14 @@ namespace Peak.AP
             }
         }
 
+        public void Disconnect()
+        {
+            _intentionalDisconnect = true;
+            CancelReconnect();
+            SetSlotAscentLimit(-1);
+            if (_session?.Socket.Connected == true) _session.Socket.Disconnect();
+        }
+
         public void CancelReconnect()
         {
             _wantReconnect = false;
@@ -4840,6 +4926,11 @@ namespace Peak.AP
         {
             try
             {
+                if (_intentionalDisconnect)
+                {
+                    TryCloseSession();
+                    return;
+                }
                 if (!result.Successful)
                 {
                     string msg = (result is LoginFailure lf) ? lf.Errors?.FirstOrDefault() ?? "Login failed." : "Login failed.";
@@ -4911,18 +5002,6 @@ namespace Peak.AP
                 };
 
                 _session.Socket.SendPacket(new SyncPacket());
-                if (_stateData.ReportedChecks.Count > 0)
-                {
-                    try
-                    {
-                        _session.Locations.CompleteLocationChecks(_stateData.ReportedChecks.ToArray());
-
-                    }
-                    catch (Exception ex)
-                    {
-                        _log.LogWarning("[PeakPelago] Resubmit checks failed: " + ex.Message);
-                    }
-                }
                 var loginResult = result as LoginSuccessful;
                 if (loginResult != null && loginResult.SlotData != null)
                 {
@@ -5247,14 +5326,9 @@ namespace Peak.AP
                     _trackerItemSpawning = ReadBoolOption(loginResult, "tracker_item_spawning", _trackerItemSpawning);
 
                     LoadOfflineChecks();
-                    if (_stateData.OfflineChecks.Count > 0)
-                    {
-                        ReportOfflineChecks();
-                    }
                     _reconnectAttempts = 0;
                     _wantReconnect = false;
 
-                    RecoverAscentUnlocks();
                     RecoverProgressiveMountain();
                     RecoverEnduranceUpgrades();
                     EvaluateGoalCompletion();
@@ -5273,6 +5347,8 @@ namespace Peak.AP
                     _log.LogWarning("[PeakPelago] No slot data available, using default stamina settings");
                     _staminaManager.Initialize(false, false);
                 }
+                RecoverAscentUnlocks();
+                ResumeLocationChecks(_session);
                 SaveState();
                 _status = "Connected";
                 _wantReconnect = false;
@@ -5406,6 +5482,12 @@ namespace Peak.AP
                     ReportCheckByName("Idol Dunked");
                 }
 
+                if (_collectedBadges.Contains(ACHIEVEMENTTYPE.RuleZeroBadge) && !_stateData.GoalSoulFreed)
+                {
+                    _stateData.GoalSoulFreed = true;
+                    SaveState();
+                }
+
                 EvaluateGoalCompletion();
             }
             catch (Exception ex)
@@ -5509,6 +5591,7 @@ namespace Peak.AP
             finally
             {
                 _session = null;
+                SetSlotAscentLimit(-1);
                 _hasRebuiltBadges = false;
                 _status = "Disconnected";
             }
@@ -5792,6 +5875,8 @@ namespace Peak.AP
                 }
                 _trapLinkService?.Update();
                 ProcessItemQueue();
+                if (isCurrentlyConnected && _status == "Connected" && _stateData.OfflineChecks.Count > 0)
+                    SendPendingLocationChecks();
                 CampfireModelSpawner.CleanupDestroyedCampfires();
                 SoulOrbiterManager.Tick();
 
@@ -6063,7 +6148,7 @@ namespace Peak.AP
         private void SaveState()
         {
             if (!PhotonNetwork.IsMasterClient) return;
-            if (_session == null || _session.Socket == null || !_session.Socket.Connected) return;
+            if (_session == null || !_stateManager.HasSessionId) return;
             _stateManager.Save(_stateData);
         }
         private void SaveOfflineChecks()
@@ -6075,65 +6160,72 @@ namespace Peak.AP
             _stateManager.LoadOfflineChecks(_stateData.OfflineChecks);
         }
 
-        private void ReportOfflineChecks()
+        private void ResumeLocationChecks(ArchipelagoSession session)
         {
-            try
+            session.Socket.PacketReceived += packet =>
             {
-                if (_stateData.OfflineChecks.Count == 0)
-                    return;
-
-                
-
-                var checksToReport = _stateData.OfflineChecks.ToArray();
-                var successfulChecks = new List<long>();
-
-                foreach (long checkId in checksToReport)
-                {
-                    try
+                if (packet is RoomUpdatePacket update && update.CheckedLocations?.Length > 0)
+                    _mainThreadActions.Enqueue(() =>
                     {
-                        if (_stateData.ReportedChecks.Contains(checkId))
-                        {
-                            successfulChecks.Add(checkId);
-                            continue;
-                        }
+                        if (_session == session) ConfirmLocationChecks(update.CheckedLocations);
+                    });
+            };
 
-                        _session.Locations.CompleteLocationChecks(new long[] { checkId });
-                        _stateData.ReportedChecks.Add(checkId);
-                        successfulChecks.Add(checkId);
+            _slotLocationIds = new HashSet<long>(session.Locations.AllLocations);
+            var missing = new HashSet<long>(session.Locations.AllMissingLocations);
+            ConfirmLocationChecks(_stateData.OfflineChecks.Where(id => !missing.Contains(id)).ToArray());
+            _stateData.OfflineChecks.UnionWith(_stateData.ReportedChecks.Where(missing.Contains));
+            _retryLocationChecksAt = 0f;
+        }
 
-                        string locationName = "Unknown";
-                        try { locationName = _session.Locations.GetLocationNameFromId(checkId, "PEAK"); }
-                        catch { }
-
-                        
-                    }
-                    catch (Exception ex)
-                    {
-                        _log.LogWarning($"[PeakPelago] Failed to report queued check {checkId}: {ex.Message}");
-                    }
-                }
-
-                foreach (long checkId in successfulChecks)
-                {
-                    _stateData.OfflineChecks.Remove(checkId);
-                }
-
-                if (_stateData.OfflineChecks.Count > 0)
-                {
-                    _log.LogWarning($"[PeakPelago] {_stateData.OfflineChecks.Count} checks still queued (failed to report)");
-                    SaveOfflineChecks();
-                }
-                else
-                {
-                    _stateManager.DeleteOfflineChecksFile();
-                }
-
-                SaveState();
-            }
-            catch (Exception ex)
+        private void ConfirmLocationChecks(long[] checks)
+        {
+            bool changed = false;
+            foreach (long id in checks)
             {
-                _log.LogError("[PeakPelago] Error reporting offline checks: " + ex.Message);
+                if (!_stateData.OfflineChecks.Remove(id)) continue;
+                _stateData.ReportedChecks.Add(id);
+                changed = true;
             }
+            if (!changed) return;
+
+            _stateManager.StateDirty = true;
+            SaveState();
+            if (_stateData.OfflineChecks.Count == 0)
+                _stateManager.DeleteOfflineChecksFile();
+            else
+                SaveOfflineChecks();
+        }
+
+        private void SendPendingLocationChecks()
+        {
+            var session = _session;
+            if (session == null || _sendingLocationChecksFor == session || Time.unscaledTime < _retryLocationChecksAt) return;
+
+            var checks = _stateData.OfflineChecks.ToArray();
+            _sendingLocationChecksFor = session;
+            _retryLocationChecksAt = Time.unscaledTime + RECONNECT_DELAY;
+            Task.Run(() =>
+            {
+                Exception failure = null;
+                try
+                {
+                    session.Locations.CompleteLocationChecks(checks);
+                }
+                catch (Exception ex)
+                {
+                    failure = ex;
+                }
+                _mainThreadActions.Enqueue(() =>
+                {
+                    if (_sendingLocationChecksFor == session) _sendingLocationChecksFor = null;
+                    if (_session == session && failure != null)
+                    {
+                        _retryLocationChecksAt = Time.unscaledTime + RECONNECT_DELAY;
+                        _log.LogWarning("[PeakPelago] Will retry queued location checks: " + failure.Message);
+                    }
+                });
+            });
         }
         /// <summary>Handle achievement events to report badge checks to Archipelago</summary>
         private void OnAchievementThrown(ACHIEVEMENTTYPE achievementType)
@@ -6223,11 +6315,13 @@ namespace Peak.AP
 
         public void OnPlayerPropertiesUpdate(Photon.Realtime.Player targetPlayer, Hashtable changedProps)
         {
-
+            if (!targetPlayer.IsLocal && targetPlayer.IsMasterClient && changedProps.ContainsKey(AscentLimitProperty))
+                RefreshAscentContext();
         }
 
         public void OnMasterClientSwitched(Photon.Realtime.Player newMasterClient)
         {
+            RefreshAscentContext();
             _log.LogInfo("[PeakPelago] Master client switched to: " + newMasterClient.NickName);
         }
     }

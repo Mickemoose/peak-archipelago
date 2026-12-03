@@ -10,15 +10,28 @@ namespace Peak.AP
     {
         public const float DEFAULT_LIFETIME = 60f;
         public const float SHRINK_DURATION = 2f;
+        public const float EXPANDING_START_SCALE = 0.25f;
+        public const float EXPANDING_END_SCALE = 3f;
 
         public static void SpawnAntiSphereOnPlayer(ManualLogSource log, PhotonView view, float lifetime = DEFAULT_LIFETIME)
         {
+            SpawnOnPlayer(log, view, lifetime, false);
+        }
+
+        public static void SpawnExpandingAntiSphereOnPlayer(ManualLogSource log, PhotonView view, float lifetime = DEFAULT_LIFETIME)
+        {
+            SpawnOnPlayer(log, view, lifetime, true);
+        }
+
+        private static void SpawnOnPlayer(ManualLogSource log, PhotonView view, float lifetime, bool expanding)
+        {
+            string label = expanding ? "expanding anti-sphere" : "anti-sphere";
             try
             {
                 var targetCharacter = TrapHelpers.GetRandomValidCharacter();
                 if (targetCharacter == null)
                 {
-                    log.LogWarning("[PeakPelago] Cannot spawn anti-sphere - no valid characters found");
+                    log.LogWarning($"[PeakPelago] Cannot spawn {label} - no valid characters found");
                     return;
                 }
 
@@ -27,11 +40,16 @@ namespace Peak.AP
                     : targetCharacter.characterName;
 
                 Vector3 spawnPosition = targetCharacter.Center;
-                log.LogInfo($"[PeakPelago] Spawning anti-sphere at {characterName}'s position: {spawnPosition}");
+                log.LogInfo($"[PeakPelago] Spawning {label} at {characterName}'s position: {spawnPosition}");
 
                 if (view != null && PhotonNetwork.IsConnected)
                 {
-                    view.RPC("RPC_SpawnAntiSphere", RpcTarget.All, spawnPosition.x, spawnPosition.y, spawnPosition.z, lifetime);
+                    string rpc = expanding ? "RPC_SpawnExpandingAntiSphere" : "RPC_SpawnAntiSphere";
+                    view.RPC(rpc, RpcTarget.All, spawnPosition.x, spawnPosition.y, spawnPosition.z, lifetime);
+                }
+                else if (expanding)
+                {
+                    SpawnExpandingAntiSphereAt(log, spawnPosition, lifetime);
                 }
                 else
                 {
@@ -40,12 +58,22 @@ namespace Peak.AP
             }
             catch (Exception ex)
             {
-                log.LogError($"[PeakPelago] Error spawning anti-sphere: {ex.Message}");
+                log.LogError($"[PeakPelago] Error spawning {label}: {ex.Message}");
                 log.LogError($"[PeakPelago] Stack trace: {ex.StackTrace}");
             }
         }
 
         public static void SpawnAntiSphereAt(ManualLogSource log, Vector3 position, float lifetime)
+        {
+            SpawnAt(log, position, lifetime, 1f, 1f, 0f);
+        }
+
+        public static void SpawnExpandingAntiSphereAt(ManualLogSource log, Vector3 position, float lifetime)
+        {
+            SpawnAt(log, position, lifetime, EXPANDING_START_SCALE, EXPANDING_END_SCALE, lifetime);
+        }
+
+        private static void SpawnAt(ManualLogSource log, Vector3 position, float lifetime, float startScale, float endScale, float growDuration)
         {
             try
             {
@@ -77,7 +105,7 @@ namespace Peak.AP
                 }
 
                 var controller = sphere.AddComponent<AntiSphereLifetime>();
-                controller.Begin(antiSphere, lifetime);
+                controller.Begin(antiSphere, lifetime, startScale, endScale, growDuration);
             }
             catch (Exception ex)
             {
@@ -103,28 +131,50 @@ namespace Peak.AP
     public class AntiSphereLifetime : MonoBehaviour
     {
         private global::Peak.AntiSphere _sphere;
+        private Vector3 _baseScale;
         private bool _released;
 
-        public void Begin(global::Peak.AntiSphere sphere, float lifetime)
+        public void Begin(global::Peak.AntiSphere sphere, float lifetime, float startScale, float endScale, float growDuration)
         {
             _sphere = sphere;
+            _baseScale = transform.localScale;
+            transform.localScale = _baseScale * startScale;
+
             if (lifetime > 0f)
             {
-                StartCoroutine(LifetimeRoutine(lifetime));
+                StartCoroutine(LifetimeRoutine(lifetime, startScale, endScale, growDuration));
+            }
+            else
+            {
+                transform.localScale = _baseScale * endScale;
             }
         }
 
-        private IEnumerator LifetimeRoutine(float lifetime)
+        private IEnumerator LifetimeRoutine(float lifetime, float startScale, float endScale, float growDuration)
         {
-            yield return new WaitForSeconds(lifetime);
-
-            Vector3 startScale = transform.localScale;
             float elapsed = 0f;
-            while (elapsed < AntiSphereEffect.SHRINK_DURATION)
+            while (elapsed < growDuration)
             {
                 elapsed += Time.deltaTime;
-                float progress = Mathf.Clamp01(elapsed / AntiSphereEffect.SHRINK_DURATION);
-                transform.localScale = startScale * (1f - progress * progress * progress);
+                float progress = Mathf.Clamp01(elapsed / growDuration);
+                transform.localScale = _baseScale * Mathf.Lerp(startScale, endScale, progress);
+                yield return null;
+            }
+            transform.localScale = _baseScale * endScale;
+
+            float remaining = lifetime - elapsed;
+            if (remaining > 0f)
+            {
+                yield return new WaitForSeconds(remaining);
+            }
+
+            Vector3 shrinkStart = transform.localScale;
+            float shrinkElapsed = 0f;
+            while (shrinkElapsed < AntiSphereEffect.SHRINK_DURATION)
+            {
+                shrinkElapsed += Time.deltaTime;
+                float progress = Mathf.Clamp01(shrinkElapsed / AntiSphereEffect.SHRINK_DURATION);
+                transform.localScale = shrinkStart * (1f - progress * progress * progress);
                 yield return null;
             }
 

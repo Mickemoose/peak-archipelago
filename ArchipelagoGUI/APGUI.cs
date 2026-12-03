@@ -22,7 +22,6 @@ namespace Peak.AP
         private RawImage _iconImage;
         private TextMeshProUGUI _versionTMP;
         private TextMeshProUGUI _statusTMP;
-        private bool _setupAttempted;
 
         // Spin state
         private RectTransform _iconRect;
@@ -61,18 +60,12 @@ namespace Peak.AP
             }
         }
 
-        private void SetupUI()
+        internal void SetupUI(VersionString versionString)
         {
-            if (_setupAttempted) return;
-
-            // Find the game's VersionString to clone its font
-            var versionString = FindFirstObjectByType<VersionString>();
-            if (versionString == null) return;
+            if (_canvasObject != null || !versionString.isActiveAndEnabled) return;
 
             var sourceText = versionString.GetComponent<TextMeshProUGUI>();
             if (sourceText == null) return;
-
-            _setupAttempted = true;
 
             // Create screen-space overlay canvas
             _canvasObject = new GameObject("PeakPelagoOverlay");
@@ -133,16 +126,7 @@ namespace Peak.AP
 
         private void Update()
         {
-            if (_plugin == null) return;
-
-            // Re-attempt setup if canvas was destroyed (e.g. scene change)
-            if (_canvasObject == null)
-            {
-                _setupAttempted = false;
-                SetupUI();
-            }
-
-            if (_iconImage == null) return;
+            if (_iconImage == null || _plugin == null) return;
 
             bool isConnected = _plugin.Status == "Connected";
             bool isConnecting = _plugin._isConnecting;

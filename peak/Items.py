@@ -162,6 +162,7 @@ filler_table = {
     "Strange Gem":                  ItemData(77066, ItemClassification.filler),
     "Morale Boost":                 ItemData(77124, ItemClassification.filler),
     "Anti-Sphere":                  ItemData(77131, ItemClassification.filler),
+    "Expanding Anti-Sphere":        ItemData(77147, ItemClassification.filler),
 }
 
 trap_table = {

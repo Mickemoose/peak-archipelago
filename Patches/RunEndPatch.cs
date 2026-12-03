@@ -23,12 +23,15 @@ namespace Peak.AP
         }
     }
 
-    [HarmonyPatch(typeof(PeakHandler), nameof(PeakHandler.EndCutsceneFinal))]
+    [HarmonyPatch(typeof(CharacterStats), nameof(CharacterStats.Win))]
     public static class NadirEndingPatch
     {
-        static void Postfix()
+        static void Postfix(CharacterStats __instance)
         {
-            PeakArchipelagoPlugin._instance?.OnRunEndedInNadir();
+            if (__instance.wonViaNadir)
+            {
+                PeakArchipelagoPlugin._instance?.OnRunEndedInNadir();
+            }
         }
     }
 }

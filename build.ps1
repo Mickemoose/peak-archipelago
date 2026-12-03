@@ -59,4 +59,20 @@ if (Test-Path $destinationPath) {
 Copy-Item -Path "peak" -Destination $destinationPath -Recurse
 
 Write-Host "Successfully copied peak folder to $destinationPath" -ForegroundColor Green
+
+# Copy the DLL into the Gale profile the game actually loads
+$galePluginDir = "F:\Gale\peak\profiles\Default\BepInEx\plugins\PeakArchipelago-PEAKPELAGO\peakpelago"
+if (Test-Path $galePluginDir) {
+    $sourceDll = (Get-Item "peakpelago\plugins\peakpelago\PeakArchipelago.dll")
+    $targetDll = Join-Path $galePluginDir "PeakArchipelago.dll"
+    if (-not (Test-Path $targetDll) -or ((Get-Item $targetDll).LastWriteTime -ne $sourceDll.LastWriteTime)) {
+        Copy-Item -Path $sourceDll.FullName -Destination $targetDll -Force
+        Write-Host "Copied DLL to Gale profile" -ForegroundColor Green
+    } else {
+        Write-Host "Gale profile DLL already current" -ForegroundColor Green
+    }
+} else {
+    Write-Host "Gale profile not found - skipped game-folder copy" -ForegroundColor Yellow
+}
+
 Write-Host "Done!" -ForegroundColor Green
