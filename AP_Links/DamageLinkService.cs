@@ -13,6 +13,7 @@ namespace Peak.AP
         private readonly ManualLogSource _log;
         private readonly ArchipelagoNotificationManager _notifications;
         private ArchipelagoSession _session;
+        private readonly LinkPacketSubscription _packets = new LinkPacketSubscription();
         private bool _isEnabled;
         private string _group = "";
         private string _playerName;
@@ -33,10 +34,7 @@ namespace Peak.AP
 
         public void Initialize(ArchipelagoSession session, bool enabled, string group, string playerName)
         {
-            if (_session != null)
-            {
-                _session.Socket.PacketReceived -= OnPacketReceived;
-            }
+            _packets.Clear();
 
             _session = session;
             _isEnabled = enabled;
@@ -45,29 +43,15 @@ namespace Peak.AP
 
             if (_isEnabled && _session != null)
             {
-                _session.Socket.PacketReceived += OnPacketReceived;
+                _packets.Listen(session, Tag, HandleDamageLinkReceived);
                 _log.LogInfo($"[PeakPelago] Damage Link service initialized (tag: {Tag})");
             }
         }
 
-        private void OnPacketReceived(ArchipelagoPacketBase packet)
-        {
-            try
-            {
-                if (!_isEnabled) return;
-                if (packet is BouncePacket bounce && bounce.Tags != null && bounce.Tags.Contains(Tag))
-                {
-                    HandleDamageLinkReceived(bounce.Data);
-                }
-            }
-            catch (Exception ex)
-            {
-                _log.LogError($"[PeakPelago] Error handling Damage Link packet: {ex.Message}");
-            }
-        }
 
         private void HandleDamageLinkReceived(Dictionary<string, JToken> data)
         {
+            if (!_isEnabled) return;
             if (data == null) return;
 
             string source = data.ContainsKey("source") ? data["source"].ToObject<string>() : "Unknown";
@@ -91,14 +75,11 @@ namespace Peak.AP
             string cause = data.ContainsKey("cause") ? data["cause"].ToObject<string>() : null;
             _log.LogInfo($"[PeakPelago] Damage Link received: {points} points from {source}");
 
-            PeakArchipelagoPlugin._instance?.EnqueueMainThread(() =>
-            {
-                string message = string.IsNullOrEmpty(cause)
-                    ? $"DamageLink: {points} damage from {source}"
-                    : $"DamageLink: {cause}";
-                _notifications?.ShowTrapLinkNotification(message);
-                PeakArchipelagoPlugin._instance.BroadcastDamageLinkDamage(amount, source);
-            });
+            string message = string.IsNullOrEmpty(cause)
+                ? $"DamageLink: {points} damage from {source}"
+                : $"DamageLink: {cause}";
+            _notifications?.ShowDamageLinkNotification(message);
+            PeakArchipelagoPlugin._instance.BroadcastDamageLinkDamage(amount, source);
         }
 
         public void ReportLocalDamage(float amount, string characterName = null)
@@ -138,8 +119,7 @@ namespace Peak.AP
                     Data = data
                 };
 
-                _session.Socket.SendPacket(bouncePacket);
-                _log.LogInfo($"[PeakPelago] Sent Damage Link: {points} points");
+                PeakArchipelagoPlugin._instance.QueueLinkPacket(_session, bouncePacket);
             }
             catch (Exception ex)
             {
@@ -149,10 +129,7 @@ namespace Peak.AP
 
         public void Shutdown()
         {
-            if (_session != null)
-            {
-                _session.Socket.PacketReceived -= OnPacketReceived;
-            }
+            _packets.Clear();
             _session = null;
             _isEnabled = false;
         }

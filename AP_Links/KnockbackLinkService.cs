@@ -13,6 +13,7 @@ namespace Peak.AP
         private readonly ManualLogSource _log;
         private readonly ArchipelagoNotificationManager _notifications;
         private ArchipelagoSession _session;
+        private readonly LinkPacketSubscription _packets = new LinkPacketSubscription();
         private bool _isEnabled;
         private string _playerName;
         private string _localUuid;
@@ -34,10 +35,7 @@ namespace Peak.AP
 
         public void Initialize(ArchipelagoSession session, bool enabled, string playerName)
         {
-            if (_session != null)
-            {
-                _session.Socket.PacketReceived -= OnPacketReceived;
-            }
+            _packets.Clear();
 
             _session = session;
             _isEnabled = enabled;
@@ -45,29 +43,15 @@ namespace Peak.AP
 
             if (_isEnabled && _session != null)
             {
-                _session.Socket.PacketReceived += OnPacketReceived;
+                _packets.Listen(session, TAG, HandleKnockbackLinkReceived);
                 _log.LogInfo("[PeakPelago] Knockback Link service initialized");
             }
         }
 
-        private void OnPacketReceived(ArchipelagoPacketBase packet)
-        {
-            try
-            {
-                if (!_isEnabled) return;
-                if (packet is BouncePacket bounce && bounce.Tags != null && bounce.Tags.Contains(TAG))
-                {
-                    HandleKnockbackLinkReceived(bounce.Data);
-                }
-            }
-            catch (Exception ex)
-            {
-                _log.LogError($"[PeakPelago] Error handling Knockback Link packet: {ex.Message}");
-            }
-        }
 
         private void HandleKnockbackLinkReceived(Dictionary<string, JToken> data)
         {
+            if (!_isEnabled) return;
             if (data == null) return;
 
             if (data.ContainsKey("uuid"))
@@ -110,14 +94,11 @@ namespace Peak.AP
             _log.LogInfo($"[PeakPelago] Knockback Link received: {force.magnitude:F1} force from {source}");
 
             Vector3 finalForce = force;
-            PeakArchipelagoPlugin._instance?.EnqueueMainThread(() =>
-            {
-                string message = string.IsNullOrEmpty(cause)
-                    ? $"KnockbackLink: knockback from {source}"
-                    : $"KnockbackLink: {cause}";
-                _notifications?.ShowTrapLinkNotification(message);
-                PeakArchipelagoPlugin._instance.BroadcastKnockbackLink(finalForce, source);
-            });
+            string message = string.IsNullOrEmpty(cause)
+                ? $"KnockbackLink: knockback from {source}"
+                : $"KnockbackLink: {cause}";
+            _notifications?.ShowKnockbackLinkNotification(message);
+            PeakArchipelagoPlugin._instance.BroadcastKnockbackLink(finalForce, source);
         }
 
         public void ReportLocalKnockback(Vector3 force, string characterName)
@@ -154,8 +135,7 @@ namespace Peak.AP
                     Data = data
                 };
 
-                _session.Socket.SendPacket(bouncePacket);
-                _log.LogInfo($"[PeakPelago] Sent Knockback Link: {force.magnitude:F1} force");
+                PeakArchipelagoPlugin._instance.QueueLinkPacket(_session, bouncePacket);
             }
             catch (Exception ex)
             {
@@ -165,10 +145,7 @@ namespace Peak.AP
 
         public void Shutdown()
         {
-            if (_session != null)
-            {
-                _session.Socket.PacketReceived -= OnPacketReceived;
-            }
+            _packets.Clear();
             _session = null;
             _isEnabled = false;
         }

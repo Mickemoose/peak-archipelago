@@ -319,10 +319,6 @@ namespace Peak.AP
                 if (p == null) return;
                 p._deathLinkEnabled = val;
                 p.cfgDeathLinkEnabled.Value = val;
-                if (val)
-                    p._deathLinkService?.EnableDeathLink();
-                else
-                    p._deathLinkService?.DisableDeathLink();
                 p.SendUpdatedLinkTags();
             });
 

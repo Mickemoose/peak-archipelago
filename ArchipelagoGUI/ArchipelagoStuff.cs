@@ -12,6 +12,52 @@ namespace Peak.AP
         private readonly string _localSlotName;
         private PlayerConnectionLog _connectionLog;
         private PhotonView _photonView;
+        private readonly RingDeltaDisplay _ringDisplay = new RingDeltaDisplay();
+        private RingTotals _ringBroadcast;
+        private float _nextRingBroadcast;
+        private readonly LinkNotices _trapNotices = new LinkNotices();
+        private readonly LinkNotices _damageNotices = new LinkNotices();
+        private readonly LinkNotices _knockbackNotices = new LinkNotices();
+
+        private sealed class LinkNotices
+        {
+            private float _next;
+            private string _latest;
+            private int _count;
+            private bool _varied;
+            public bool Pending => _count > 0;
+
+            public string Add(string message, float now)
+            {
+                if (_count == 0 && now >= _next)
+                {
+                    _next = now + 1f;
+                    return message;
+                }
+                if (_count > 0 && _latest != message) _varied = true;
+                _latest = message;
+                _count++;
+                return Flush(now);
+            }
+
+            public string Flush(float now)
+            {
+                if (!Pending || now < _next) return null;
+                string message = _latest;
+                if (_count > 1) message += _varied ? $" (latest of {_count})" : $" (×{_count})";
+                Clear();
+                _next = now + 1f;
+                return message;
+            }
+
+            public void Clear()
+            {
+                _next = 0f;
+                _latest = null;
+                _count = 0;
+                _varied = false;
+            }
+        }
 
         // Color for the local player's slot name
         private readonly Color _mySlotColor = new Color(0.7f, 0.4f, 1f);
@@ -106,22 +152,15 @@ namespace Peak.AP
 
                 string message = $"{fromTag}{fromName}</color> sent {itemTag}{itemName}</color> to {toTag}{toName}</color>";
 
-                // Use reflection to call AddMessage (it's private)
-                var addMessageMethod = _connectionLog.GetType().GetMethod("AddMessage",
-                    System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+                _connectionLog.AddMessage(message);
 
-                if (addMessageMethod != null)
+                // Play sound only if receiving an item (not sending)
+                if (toIsMe && _connectionLog.sfxJoin != null)
                 {
-                    addMessageMethod.Invoke(_connectionLog, [message]);
-
-                    // Play sound only if receiving an item (not sending)
-                    if (toIsMe && _connectionLog.sfxJoin != null)
-                    {
-                        _connectionLog.sfxJoin.Play();
-                    }
-
-                    _log.LogDebug($"[PeakPelago] Displayed notification: {fromName} -> {itemName} -> {toName}");
+                    _connectionLog.sfxJoin.Play();
                 }
+
+                _log.LogDebug($"[PeakPelago] Displayed notification: {fromName} -> {itemName} -> {toName}");
             }
             catch (Exception ex)
             {
@@ -175,19 +214,13 @@ namespace Peak.AP
                     return;
                 }
 
-                var addMessageMethod = _connectionLog.GetType().GetMethod("AddMessage",
-                    System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+                // Use joined color (green) for positive messages
+                string colorTag = GetColorTag(_connectionLog.joinedColor);
+                string formattedMessage = colorTag + message + "</color>";
 
-                if (addMessageMethod != null)
-                {
-                    // Use joined color (green) for positive messages
-                    string colorTag = GetColorTag(_connectionLog.joinedColor);
-                    string formattedMessage = colorTag + message + "</color>";
+                _connectionLog.AddMessage(formattedMessage);
 
-                    addMessageMethod.Invoke(_connectionLog, new object[] { formattedMessage });
-
-                    _log.LogDebug($"[PeakPelago] Displayed message: {message}");
-                }
+                _log.LogDebug($"[PeakPelago] Displayed message: {message}");
             }
             catch (Exception ex)
             {
@@ -233,16 +266,10 @@ namespace Peak.AP
 
                 if (_connectionLog == null) return;
 
-                var addMessageMethod = _connectionLog.GetType().GetMethod("AddMessage",
-                    System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+                string colorTag = GetColorTag(_connectionLog.leftColor);
+                string formattedMessage = colorTag + message + "</color>";
 
-                if (addMessageMethod != null)
-                {
-                    string colorTag = GetColorTag(_connectionLog.leftColor);
-                    string formattedMessage = colorTag + message + "</color>";
-
-                    addMessageMethod.Invoke(_connectionLog, [formattedMessage]);
-                }
+                _connectionLog.AddMessage(formattedMessage);
             }
             catch (Exception ex)
             {
@@ -282,16 +309,10 @@ namespace Peak.AP
 
                 if (_connectionLog == null) return;
 
-                var addMessageMethod = _connectionLog.GetType().GetMethod("AddMessage",
-                    System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+                string colorTag = GetColorTag(color);
+                string formattedMessage = colorTag + message + "</color>";
 
-                if (addMessageMethod != null)
-                {
-                    string colorTag = GetColorTag(color);
-                    string formattedMessage = colorTag + message + "</color>";
-
-                    addMessageMethod.Invoke(_connectionLog, new object[] { formattedMessage });
-                }
+                _connectionLog.AddMessage(formattedMessage);
             }
             catch (Exception ex)
             {
@@ -373,22 +394,16 @@ namespace Peak.AP
                 FindConnectionLog();
                 if (_connectionLog == null) return;
 
-                var addMessageMethod = _connectionLog.GetType().GetMethod("AddMessage",
-                    System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+                string deathTag = GetColorTag(new Color(1f, 0.2f, 0.2f));
+                string sourceTag = GetColorTag(_connectionLog.userColor);
+                
+                string message = $"{deathTag}Death Link:</color> {source} {sourceTag}{cause}</color>";
+                
+                _connectionLog.AddMessage(message);
 
-                if (addMessageMethod != null)
+                if (_connectionLog.sfxLeave != null)
                 {
-                    string deathTag = GetColorTag(new Color(1f, 0.2f, 0.2f));
-                    string sourceTag = GetColorTag(_connectionLog.userColor);
-                    
-                    string message = $"{deathTag}Death Link:</color> {source} {sourceTag}{cause}</color>";
-                    
-                    addMessageMethod.Invoke(_connectionLog, new object[] { message });
-
-                    if (_connectionLog.sfxLeave != null)
-                    {
-                        _connectionLog.sfxLeave.Play();
-                    }
+                    _connectionLog.sfxLeave.Play();
                 }
             }
             catch (Exception ex)
@@ -427,9 +442,13 @@ namespace Peak.AP
             ShowSimpleMessage("GOAL COMPLETE!");
         }
 
-        public void ShowTrapLinkNotification(string message)
+        public void ShowTrapLinkNotification(string message) => PublishLinkNotice(_trapNotices.Add(message, Time.unscaledTime));
+        internal void ShowDamageLinkNotification(string message) => PublishLinkNotice(_damageNotices.Add(message, Time.unscaledTime));
+        internal void ShowKnockbackLinkNotification(string message) => PublishLinkNotice(_knockbackNotices.Add(message, Time.unscaledTime));
+
+        private void PublishLinkNotice(string message)
         {
-            ShowColoredMessage(message, new Color(1f, 0.5f, 0f));
+            if (message != null) ShowColoredMessage(message, new Color(1f, 0.5f, 0f));
         }
 
         public void ShowDeathLinkSent(string message)
@@ -437,9 +456,50 @@ namespace Peak.AP
             ShowColoredMessage(message, new Color(1f, 0.2f, 0.2f));
         }
 
-        public void ShowRingLinkNotification(string message)
+        public void ShowBreathLinkNotification(string cause, bool sent)
         {
-            ShowColoredMessage(message, new Color(1f, 0.84f, 0f));
+            string label = sent ? "Breath Link sent" : "Breath Link";
+            string detail = string.IsNullOrWhiteSpace(cause) ? "Out of breath!" : cause;
+            ShowColoredMessage($"{label} · {detail}", new Color(0.48f, 0.88f, 1f));
+        }
+
+        public void ShowRingDelta(int amount, bool sent)
+        {
+            if (amount == 0) return;
+            var delta = new RingTotals();
+            delta.Add(amount, sent);
+            _ringDisplay.Add(delta);
+            if (_photonView != null && PhotonNetwork.IsMasterClient && PhotonNetwork.CurrentRoom?.PlayerCount > 1)
+                _ringBroadcast.Merge(delta);
+        }
+
+        internal void ReceiveRingTotals(RingTotals totals) => _ringDisplay.Add(totals);
+
+        internal void ClearLinkFeedback()
+        {
+            _trapNotices.Clear();
+            _damageNotices.Clear();
+            _knockbackNotices.Clear();
+            _ringBroadcast = default;
+            _ringDisplay.Clear();
+        }
+
+        internal void UpdateLinkFeedback()
+        {
+            if (_trapNotices.Pending || _damageNotices.Pending || _knockbackNotices.Pending)
+            {
+                float now = Time.unscaledTime;
+                PublishLinkNotice(_trapNotices.Flush(now));
+                PublishLinkNotice(_damageNotices.Flush(now));
+                PublishLinkNotice(_knockbackNotices.Flush(now));
+            }
+            _ringDisplay.Tick();
+            if (!_ringBroadcast.Any || Time.unscaledTime < _nextRingBroadcast) return;
+            var totals = _ringBroadcast;
+            _ringBroadcast = default;
+            _nextRingBroadcast = Time.unscaledTime + 0.18f;
+            if (_photonView != null && PhotonNetwork.IsMasterClient && PhotonNetwork.CurrentRoom?.PlayerCount > 1)
+                _photonView.RPC("RPC_RingDelta", RpcTarget.Others, totals.Gain, totals.Loss, totals.SentGain, totals.SentLoss);
         }
 
         public void ShowEnergyLinkNotification(string message)

@@ -13,6 +13,7 @@ namespace Peak.AP
     {
         private readonly ManualLogSource _log;
         private ArchipelagoSession _session;
+        private readonly LinkPacketSubscription _packets = new LinkPacketSubscription();
         private bool _isEnabled;
         private int _connectionId;
         private ArchipelagoNotificationManager _notifications;
@@ -31,12 +32,15 @@ namespace Peak.AP
 
         public void Initialize(ArchipelagoSession session, bool enabled)
         {
+            _packets.Clear();
+            _lastBreathSent = _lastBreathReceived = DateTime.MinValue;
+            _isDepleting = false;
             _session = session;
             _isEnabled = enabled;
 
             if (_isEnabled && _session != null)
             {
-                _session.Socket.PacketReceived += OnPacketReceived;
+                _packets.Listen(session, "BreathLink", HandleBreathLinkReceived);
                 _log.LogInfo($"[PeakPelago] Breath Link service initialized (Connection ID: {_connectionId})");
             }
         }
@@ -69,8 +73,6 @@ namespace Peak.AP
                     return;
                 }
 
-                _lastBreathSent = DateTime.Now;
-
                 var data = new Dictionary<string, JToken>
                 {
                     { "time", JToken.FromObject(DateTimeOffset.UtcNow.ToUnixTimeSeconds()) },
@@ -84,9 +86,9 @@ namespace Peak.AP
                     Data = data
                 };
 
-                _session.Socket.SendPacket(bouncePacket);
-                _log.LogInfo($"[PeakPelago] Breath Link sent: {source}");
-                _notifications.ShowDeathLink("BreathLink", source);
+                if (PeakArchipelagoPlugin._instance.QueueLinkPacket(_session, bouncePacket,
+                    () => _notifications.ShowBreathLinkNotification(source, true)))
+                    _lastBreathSent = DateTime.Now;
             }
             catch (Exception ex)
             {
@@ -94,27 +96,10 @@ namespace Peak.AP
             }
         }
 
-        private void OnPacketReceived(ArchipelagoPacketBase packet)
-        {
-            try
-            {
-                if (packet is BouncePacket bounce)
-                {
-                    if (bounce.Tags != null && bounce.Tags.Contains("BreathLink") && _isEnabled)
-                    {
-                        var data = bounce.Data;
-                        PeakArchipelagoPlugin._instance?.EnqueueMainThread(() => HandleBreathLinkReceived(data));
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                _log.LogError($"[PeakPelago] Error handling Breath Link packet: {ex.Message}");
-            }
-        }
 
         private void HandleBreathLinkReceived(Dictionary<string, JToken> data)
         {
+            if (!_isEnabled) return;
             try
             {
                 string currentScene = UnityEngine.SceneManagement.SceneManager.GetActiveScene().name;
@@ -139,10 +124,10 @@ namespace Peak.AP
 
                 _lastBreathReceived = DateTime.Now;
 
-                string cause = data.ContainsKey("cause") ? data["cause"].ToObject<string>() : "Unknown";
+                string cause = data.TryGetValue("cause", out var causeToken) ? causeToken.ToObject<string>() : null;
                 _log.LogInfo($"[PeakPelago] Breath Link received from: {cause}");
 
-                _notifications.ShowDeathLink("BreathLink: Out of breath!", cause);
+                _notifications.ShowBreathLinkNotification(cause, false);
 
                 // Deplete stamina for all players via RPC
                 DepleteAllPlayersStamina();
@@ -201,10 +186,7 @@ namespace Peak.AP
 
         public void Cleanup()
         {
-            if (_session != null)
-            {
-                _session.Socket.PacketReceived -= OnPacketReceived;
-            }
+            _packets.Clear();
         }
     }
 }

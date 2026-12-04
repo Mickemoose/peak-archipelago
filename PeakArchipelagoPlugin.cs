@@ -179,6 +179,25 @@ namespace Peak.AP
         public Dictionary<string, string> _activeHints = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         public event Action OnHintsChanged;
 
+        private LinkSendQueue _linkSends;
+        private readonly LinkPacketSubscription _groupedDeaths = new LinkPacketSubscription();
+
+        internal bool QueueLinkWork(ArchipelagoSession session, string name, Action send, Action sent = null, Action failed = null)
+        {
+            return _linkSends?.Enqueue(session, name, send, sent, failed) == true;
+        }
+
+        internal bool QueueLinkPacket(ArchipelagoSession session, ArchipelagoPacketBase packet, Action sent = null, Action failed = null)
+        {
+            return QueueLinkWork(session, packet.PacketType.ToString(), () => session.Socket.SendPacket(packet), sent, failed);
+        }
+
+        internal void ReceiveLink(ArchipelagoSession session, Action apply)
+        {
+            var queue = _linkSends;
+            if (queue != null && queue.Owns(session)) queue.Complete(apply);
+        }
+
         public void EnqueueMainThread(Action action)
         {
             if (action != null) _mainThreadActions.Enqueue(action);
@@ -699,6 +718,13 @@ namespace Peak.AP
         }
 
         [PunRPC]
+        private void RPC_RingDelta(long gain, long loss, long sentGain, long sentLoss, PhotonMessageInfo info)
+        {
+            if (info.Sender != PhotonNetwork.MasterClient) return;
+            _notifications?.ReceiveRingTotals(new RingTotals { Gain = gain, Loss = loss, SentGain = sentGain, SentLoss = sentLoss });
+        }
+
+        [PunRPC]
         private void ShowColoredMessageRPC(string message, float r, float g, float b)
         {
             _notifications?.ReceiveColoredMessageRPC(message, r, g, b);
@@ -814,10 +840,13 @@ namespace Peak.AP
                     return;
                 }
 
+                Action sent = () => _notifications.ShowDeathLinkSent("DeathLink Sent!");
+                bool queued;
                 if (string.IsNullOrEmpty(_deathLinkGroup))
                 {
                     var deathLink = new DeathLink(cfgSlot.Value, cause);
-                    _deathLinkService.SendDeathLink(deathLink);
+                    var service = _deathLinkService;
+                    queued = QueueLinkWork(_session, "DeathLink", () => service.SendDeathLink(deathLink), sent);
                 }
                 else
                 {
@@ -835,10 +864,9 @@ namespace Peak.AP
                         Tags = new List<string> { "DeathLink" + _deathLinkGroup },
                         Data = data
                     };
-                    _session.Socket.SendPacket(bouncePacket);
+                    queued = QueueLinkPacket(_session, bouncePacket, sent);
                 }
-                _lastDeathLinkSent = DateTime.Now;
-                _notifications.ShowDeathLinkSent("DeathLink Sent!");
+                if (queued) _lastDeathLinkSent = DateTime.Now;
 
             }
             catch (Exception ex)
@@ -847,16 +875,11 @@ namespace Peak.AP
             }
         }
 
-        private void OnGroupedDeathLinkPacket(ArchipelagoPacketBase packet)
+        private void OnGroupedDeathLink(Dictionary<string, JToken> data)
         {
             try
             {
                 if (!_deathLinkEnabled || string.IsNullOrEmpty(_deathLinkGroup)) return;
-                if (!(packet is BouncePacket bounce)) return;
-                if (bounce.Tags == null || !bounce.Tags.Contains("DeathLink" + _deathLinkGroup)) return;
-
-                var data = bounce.Data;
-                if (data == null) return;
 
                 string source = data.ContainsKey("source") ? data["source"].ToObject<string>() : "Unknown";
                 if (source == cfgSlot.Value)
@@ -872,7 +895,7 @@ namespace Peak.AP
                 }
 
                 string cause = data.ContainsKey("cause") ? data["cause"].ToObject<string>() : "Death Link";
-                _mainThreadActions.Enqueue(() => HandleDeathLinkReceived(cause, source));
+                HandleDeathLinkReceived(cause, source);
             }
             catch (Exception ex)
             {
@@ -4800,6 +4823,10 @@ namespace Peak.AP
                 string url = host.Contains(":") ? host : (host + ":" + cfgPort.Value);
 
                 var session = ArchipelagoSessionFactory.CreateSession(url);
+                _linkSends?.Stop();
+                _groupedDeaths.Clear();
+                var sends = new LinkSendQueue(session, EnqueueMainThread, _log);
+                _linkSends = sends;
                 _session = session;
 
                 // Log server messages to the BepInEx console
@@ -4807,6 +4834,7 @@ namespace Peak.AP
 
                 _session.Socket.SocketClosed += reason =>
                 {
+                    sends.Stop();
                     if (_session != null && !ReferenceEquals(_session, session)) return;
                     _log.LogWarning("[PeakPelago] Socket closed: " + reason);
                     _status = "Disconnected";
@@ -4848,7 +4876,10 @@ namespace Peak.AP
                         );
 
                         // Marshal all post-login work back to the main thread
-                        _mainThreadActions.Enqueue(() => OnConnectResult(result, slotName));
+                        _mainThreadActions.Enqueue(() =>
+                        {
+                            if (ReferenceEquals(_session, session)) OnConnectResult(result, slotName);
+                        });
                     }
                     catch (Exception ex)
                     {
@@ -4887,7 +4918,7 @@ namespace Peak.AP
             try
             {
                 var updatePacket = new ConnectUpdatePacket { Tags = tags.ToArray() };
-                _session.Socket.SendPacket(updatePacket);
+                QueueLinkPacket(_session, updatePacket);
                 _log.LogInfo($"[PeakPelago] Updated link tags: [{string.Join(", ", tags)}]");
             }
             catch (Exception ex)
@@ -4898,6 +4929,7 @@ namespace Peak.AP
 
         public void Disconnect()
         {
+            _linkSends?.Stop();
             _intentionalDisconnect = true;
             CancelReconnect();
             SetSlotAscentLimit(-1);
@@ -4941,8 +4973,11 @@ namespace Peak.AP
                 }
 
                 // Ask for datapackage for our game so helper name<->id lookups work
-                _session.Socket.SendPacket(new GetDataPackagePacket { Games = new[] { "PEAK" } });
+                var session = _session;
+                QueueLinkPacket(session, new GetDataPackagePacket { Games = new[] { "PEAK" } });
                 _deathLinkService = _session.CreateDeathLinkService();
+                _lastDeathLinkSent = _lastDeathLinkReceived = DateTime.MinValue;
+                _lastGroupedDeathLinkSent = 0;
 
                 _deathLinkService.OnDeathLinkReceived += (deathLink) =>
                 {
@@ -4958,7 +4993,7 @@ namespace Peak.AP
 
                         string cause = deathLink.Cause ?? "Death Link";
                         string source = deathLink.Source;
-                        _mainThreadActions.Enqueue(() => HandleDeathLinkReceived(cause, source));
+                        ReceiveLink(session, () => HandleDeathLinkReceived(cause, source));
                     }
                     catch (Exception ex)
                     {
@@ -5001,7 +5036,7 @@ namespace Peak.AP
                     }
                 };
 
-                _session.Socket.SendPacket(new SyncPacket());
+                QueueLinkPacket(session, new SyncPacket());
                 var loginResult = result as LoginSuccessful;
                 if (loginResult != null && loginResult.SlotData != null)
                 {
@@ -5174,13 +5209,9 @@ namespace Peak.AP
                         if (_deathLinkEnabled)
                         {
                             tags.Add("DeathLink" + _deathLinkGroup);
-                            if (string.IsNullOrEmpty(_deathLinkGroup))
+                            if (!string.IsNullOrEmpty(_deathLinkGroup))
                             {
-                                _deathLinkService.EnableDeathLink();
-                            }
-                            else
-                            {
-                                _session.Socket.PacketReceived += OnGroupedDeathLinkPacket;
+                                _groupedDeaths.Listen(session, "DeathLink" + _deathLinkGroup, OnGroupedDeathLink);
                                 _log.LogInfo($"[PeakPelago] Death Link using group tag: DeathLink{_deathLinkGroup}");
                             }
                         }
@@ -5192,24 +5223,14 @@ namespace Peak.AP
                         {
                             Tags = tags.ToArray()
                         };
-                        _session.Socket.SendPacket(updatePacket);
-                        //
+                        QueueLinkPacket(session, updatePacket);
                     }
-                    if (_ringLinkEnabled)
-                    {
-                        _ringLinkService.Initialize(_session, _ringLinkEnabled);
-                    }
-                    if (_hardRingLinkEnabled)
-                    {
-                        _hardRingLinkService.Initialize(_session, _hardRingLinkEnabled);
-                    }
-                    if (_breathLinkEnabled)
-                    {
-                        _breathLinkService.Initialize(_session, _breathLinkEnabled);
-                    }
+                    _ringLinkService.Initialize(session, _ringLinkEnabled);
+                    _hardRingLinkService.Initialize(session, _hardRingLinkEnabled);
+                    _breathLinkService.Initialize(session, _breathLinkEnabled);
+                    _energyLinkService.Initialize(session, energyLinkEnabled, _energyLinkTeamName, this);
                     if (energyLinkEnabled)
                     {
-                        _energyLinkService.Initialize(_session, energyLinkEnabled, _energyLinkTeamName, this);
                         CampfireModelSpawner.SetEnergyLinkService(_energyLinkService);
                     }
 
@@ -5558,6 +5579,7 @@ namespace Peak.AP
 
         public void TryCloseSession()
         {
+            _linkSends?.Stop();
             try
             {
                 if (_session != null)
@@ -5829,6 +5851,7 @@ namespace Peak.AP
         {
             try
             {
+                _notifications?.UpdateLinkFeedback();
                 if (RunEnded && LoadingScreenHandler.loading)
                 {
                     RunEnded = false;
@@ -5837,6 +5860,7 @@ namespace Peak.AP
                 bool isCurrentlyConnected = _session != null && _session.Socket != null && _session.Socket.Connected;
                 if (_wasConnected && !isCurrentlyConnected)
                 {
+                    _notifications?.ClearLinkFeedback();
                     _log.LogWarning("[PeakPelago] Connection lost detected in Update()");
                     _status = "Disconnected";
                     

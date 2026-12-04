@@ -3,7 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using Archipelago.MultiClient.Net;
 using Archipelago.MultiClient.Net.Helpers;
-using Archipelago.MultiClient.Net.DataPackage;
+using Archipelago.MultiClient.Net.Packets;
 using BepInEx.Logging;
 using Newtonsoft.Json.Linq;
 using UnityEngine;
@@ -22,7 +22,10 @@ namespace Peak.AP
         private ArchipelagoSession _session;
         private bool _isEnabled;
         private string _teamName;
-        private IDataStorageHelper _dataStorageHelper;
+        private ArchipelagoSocketHelperDelagates.PacketReceivedHandler _energyHandler;
+        private readonly Dictionary<string, int> _pendingSpends = new Dictionary<string, int>();
+        private long _reservedEnergy;
+        private const string SpendId = "peakpelago_spend";
         private ArchipelagoNotificationManager _notifications;
         private Harmony _harmony;
         private long _currentEnergy = 0;
@@ -47,6 +50,11 @@ namespace Peak.AP
         /// </summary>
         public void Initialize(ArchipelagoSession session, bool enabled, string teamName, PeakArchipelagoPlugin plugin = null)
         {
+            if (_session != null && _energyHandler != null) _session.Socket.PacketReceived -= _energyHandler;
+            _energyHandler = null;
+            _pendingSpends.Clear();
+            _reservedEnergy = 0;
+            _currentEnergy = 0;
             _session = session;
             _isEnabled = enabled;
             _teamName = teamName;
@@ -60,22 +68,25 @@ namespace Peak.AP
                 {
                     if (_session != null)
                     {
-                        _dataStorageHelper = _session.DataStorage;
-                        
-                        var energyScope = _dataStorageHelper[Scope.Global, _energyKey];
-                        energyScope.OnValueChanged += HandleEnergyChanged;
-                        energyScope.Initialize(0);
-                        
-                        _log.LogInfo($"[PeakPelago] EnergyLink service initialized with session for team: {_teamName} (key: {_energyKey})");
-                        RefreshEnergyState();
+                        string key = _energyKey;
+                        _energyHandler = packet => HandleEnergyPacket(session, key, packet);
+                        session.Socket.PacketReceived += _energyHandler;
+                        var keys = new[] { key };
+                        var initialize = new SetPacket { Key = key, DefaultValue = 0,
+                            Operations = new[] { new OperationSpecification { OperationType = OperationType.Default } } };
+                        _plugin.QueueLinkWork(session, "EnergyLink initialization", () => session.Socket.SendMultiplePackets(
+                            new SetNotifyPacket { Keys = keys }, initialize, new GetPacket { Keys = keys }));
                     }
                     else
                     {
                         _log.LogInfo($"[PeakPelago] EnergyLink enabled for CLIENT - will use RPC to sync");
                     }
                     
-                    _harmony = new Harmony("com.mickemoose.peak.ap.energylink");
-                    _harmony.PatchAll(typeof(EnergyLinkPatches));
+                    if (_harmony == null)
+                    {
+                        _harmony = new Harmony("com.mickemoose.peak.ap.energylink");
+                        _harmony.PatchAll(typeof(EnergyLinkPatches));
+                    }
                     EnergyLinkPatches.SetInstance(this);
                 }
                 catch (Exception ex)
@@ -85,19 +96,35 @@ namespace Peak.AP
             }
         }
 
-        private void HandleEnergyChanged(JToken originalValue, JToken newValue, Dictionary<string, JToken> additionalArguments)
+        private void HandleEnergyPacket(ArchipelagoSession session, string key, ArchipelagoPacketBase packet)
         {
-            try
+            JToken value;
+            string id = null;
+            if (packet is SetReplyPacket reply && reply.Key == key)
             {
-                // EnergyLink is just a number, not an object
-                _currentEnergy = newValue.ToObject<long>();
-                _log.LogInfo($"[PeakPelago] EnergyLink updated from server: {_currentEnergy}");
-                _plugin?.EnqueueMainThread(BroadcastEnergyUpdate);
+                value = reply.Value;
+                if (reply.AdditionalArguments != null && reply.AdditionalArguments.TryGetValue(SpendId, out var token))
+                    id = token.Value<string>();
             }
-            catch (Exception ex)
+            else if (packet is RetrievedPacket read && read.Data != null && read.Data.TryGetValue(key, out var stored))
             {
-                _log.LogError($"[PeakPelago] Error handling EnergyLink change: {ex.Message}");
+                value = stored;
             }
+            else return;
+            if (value == null || value.Type != JTokenType.Integer || !long.TryParse(value.ToString(), out long balance)) return;
+            _plugin.ReceiveLink(session, () =>
+            {
+                ReleaseSpend(id);
+                _currentEnergy = balance;
+                BroadcastEnergyUpdate();
+            });
+        }
+
+        private void ReleaseSpend(string id)
+        {
+            if (id == null || !_pendingSpends.TryGetValue(id, out int amount)) return;
+            _pendingSpends.Remove(id);
+            _reservedEnergy -= amount;
         }
 
         public bool IsEnabled() => _isEnabled;
@@ -118,16 +145,7 @@ namespace Peak.AP
         {
             if (_session == null || !_isEnabled) return;
 
-            try
-            {
-                var energyData = _dataStorageHelper[Scope.Global, _energyKey];
-                _currentEnergy = energyData.To<long>();
-                _log.LogDebug($"[PeakPelago] EnergyLink state: {_currentEnergy}");
-            }
-            catch (Exception ex)
-            {
-                _log.LogError($"[PeakPelago] Failed to refresh EnergyLink state: {ex.Message}");
-            }
+            _plugin.QueueLinkPacket(_session, new GetPacket { Keys = new[] { _energyKey } });
         }
         /// <summary>
         /// Contribute energy to the EnergyLink pool
@@ -156,9 +174,9 @@ namespace Peak.AP
 
             try
             {
-                _dataStorageHelper[Scope.Global, _energyKey] += amount;
-                _log.LogInfo($"[PeakPelago] HOST: Contributed {amount} J from {itemName} to EnergyLink");
-                ShowContributionNotification(itemName, amount);
+                var packet = new SetPacket { Key = _energyKey, DefaultValue = 0, WantReply = true,
+                    Operations = new[] { new OperationSpecification { OperationType = OperationType.Add, Value = amount } } };
+                _plugin.QueueLinkPacket(_session, packet, () => ShowContributionNotification(itemName, amount));
             }
             catch (Exception ex)
             {
@@ -193,9 +211,9 @@ namespace Peak.AP
 
         public void BroadcastEnergyUpdate()
         {
-            if (_plugin != null && _plugin.PhotonView != null && PhotonNetwork.IsConnected)
+            if (_plugin != null && _plugin.PhotonView != null && PhotonNetwork.IsMasterClient && PhotonNetwork.CurrentRoom?.PlayerCount > 1)
             {
-                _plugin.PhotonView.RPC("RPC_UpdateEnergy", RpcTarget.All, _currentEnergy, 0);
+                _plugin.PhotonView.RPC("RPC_UpdateEnergy", RpcTarget.Others, GetCurrentEnergy(), 0);
             }
         }
 
@@ -444,22 +462,26 @@ namespace Peak.AP
             try
             {
                 // Check if we have enough (using cached value)
-                if (_currentEnergy < amount)
+                if (!HasEnergy(amount))
                 {
                     _log.LogWarning($"[PeakPelago] Not enough energy to consume {amount} (available: {_currentEnergy})");
                     return false;
                 }
                 
-                var energyOp = _dataStorageHelper[Scope.Global, _energyKey];
-                energyOp += -amount;  // Subtract the energy
-                energyOp += new OperationSpecification 
-                { 
-                    OperationType = OperationType.Max, 
-                    Value = JToken.FromObject(0) 
-                };  // Ensure it doesn't go below 0
-                
-                // Assign back to trigger the server update
-                _dataStorageHelper[Scope.Global, _energyKey] = energyOp;
+                string id = Guid.NewGuid().ToString("N");
+                var packet = new SetPacket
+                {
+                    Key = _energyKey, DefaultValue = 0, WantReply = true,
+                    Operations = new[]
+                    {
+                        new OperationSpecification { OperationType = OperationType.Add, Value = -amount },
+                        new OperationSpecification { OperationType = OperationType.Max, Value = 0 }
+                    },
+                    AdditionalArguments = new Dictionary<string, JToken> { { SpendId, id } }
+                };
+                if (!_plugin.QueueLinkPacket(_session, packet, failed: () => ReleaseSpend(id))) return false;
+                _pendingSpends.Add(id, amount);
+                _reservedEnergy += amount;
                 
                 _log.LogInfo($"[PeakPelago] Consumed {amount} energy from EnergyLink");
                 double megajoules = ((double) amount) / 1000000f;
@@ -528,12 +550,12 @@ namespace Peak.AP
         }
         public long GetCurrentEnergy()
         {
-            return _currentEnergy;
+            return _currentEnergy > _reservedEnergy ? _currentEnergy - _reservedEnergy : 0;
         }
 
         public bool HasEnergy(int amount)
         {
-            return _currentEnergy >= amount;
+            return GetCurrentEnergy() >= amount;
         }
         public int GetMaxEnergy()
         {
@@ -775,6 +797,10 @@ namespace Peak.AP
         /// </summary>
         public void Cleanup()
         {
+            if (_session != null && _energyHandler != null) _session.Socket.PacketReceived -= _energyHandler;
+            _energyHandler = null;
+            _pendingSpends.Clear();
+            _reservedEnergy = 0;
             if (_tertiaryPromptObject != null)
             {
                 UnityEngine.Object.Destroy(_tertiaryPromptObject);

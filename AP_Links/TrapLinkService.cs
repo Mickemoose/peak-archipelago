@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Threading.Tasks;
 using Archipelago.MultiClient.Net;
 using Archipelago.MultiClient.Net.Packets;
 using BepInEx.Logging;
@@ -13,6 +12,7 @@ namespace Peak.AP
     {
         private readonly ManualLogSource _log;
         private ArchipelagoSession _session;
+        private readonly LinkPacketSubscription _packets = new LinkPacketSubscription();
         private bool _isEnabled;
         private string _playerName;
         private LinkedList<string> _trapQueue = new LinkedList<string>();
@@ -454,6 +454,7 @@ namespace Peak.AP
             HashSet<string> enabledTraps,
             Action<string, bool> applyTrapEffectCallback)
         {
+            _packets.Clear();
             _session = session;
             _isEnabled = enabled;
             _playerName = playerName;
@@ -465,7 +466,7 @@ namespace Peak.AP
                 // Only subscribe to packets if we have a session (host only)
                 if (_session != null)
                 {
-                    _session.Socket.PacketReceived += OnPacketReceived;
+                    _packets.Listen(session, "TrapLink", HandleTrapLinkReceived);
                     _log.LogInfo($"[PeakPelago] Trap Link service initialized with session for player: {_playerName}");
                 }
                 else
@@ -519,25 +520,8 @@ namespace Peak.AP
                     Data = trapLinkData
                 };
 
-                var session = _session;
-                var plugin = PeakArchipelagoPlugin._instance;
-                Task.Run(() =>
-                {
-                    try
-                    {
-                        session.Socket.SendPacket(bouncePacket);
-                        plugin.EnqueueMainThread(() =>
-                        {
-                            if (_session != session) return;
-                            _log.LogInfo($"[PeakPelago] Sent Trap Link: '{standardizedTrapName}' (from '{peakTrapName}')");
-                            _notifications.ShowTrapLinkNotification($"TrapLink: sent {standardizedTrapName}");
-                        });
-                    }
-                    catch (Exception ex)
-                    {
-                        _log.LogError($"[PeakPelago] Failed to send Trap Link: {ex.Message}");
-                    }
-                });
+                PeakArchipelagoPlugin._instance.QueueLinkPacket(_session, bouncePacket,
+                    () => _notifications.ShowTrapLinkNotification($"TrapLink: sent {standardizedTrapName}"));
             }
             catch (Exception ex)
             {
@@ -548,29 +532,13 @@ namespace Peak.AP
         /// <summary>
         /// Handle incoming Archipelago packets
         /// </summary>
-        private void OnPacketReceived(ArchipelagoPacketBase packet)
-        {
-            try
-            {
-                if (packet is BouncePacket bounce)
-                {
-                    if (bounce.Tags != null && bounce.Tags.Contains("TrapLink") && _isEnabled)
-                    {
-                        HandleTrapLinkReceived(bounce.Data);
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                _log.LogError($"[PeakPelago] Error handling Trap Link packet: {ex.Message}");
-            }
-        }
 
         /// <summary>
         /// Handle incoming Trap Link packets
         /// </summary>
         private void HandleTrapLinkReceived(Dictionary<string, JToken> data)
         {
+            if (!_isEnabled) return;
             try
             {
                 // Don't process our own Trap Links
@@ -598,8 +566,7 @@ namespace Peak.AP
                     if (peakTrapName != null && _enabledTraps.Contains(peakTrapName))
                     {
                         _priorityTrap = peakTrapName;
-                        PeakArchipelagoPlugin._instance?.EnqueueMainThread(() =>
-                            _notifications.ShowTrapLinkNotification($"TrapLink: received {externalTrapName} from {source}"));
+                        _notifications.ShowTrapLinkNotification($"TrapLink: received {externalTrapName} from {source}");
                         _log.LogInfo($"[PeakPelago] Set priority trap: '{peakTrapName}' (from '{externalTrapName}')");
                     }
                     else if (peakTrapName == null)
@@ -782,10 +749,7 @@ namespace Peak.AP
 
         public void Cleanup()
         {
-            if (_session != null)
-            {
-                _session.Socket.PacketReceived -= OnPacketReceived;
-            }
+            _packets.Clear();
 
             _session = null;
             _isEnabled = false;

@@ -12,6 +12,7 @@ namespace Peak.AP
     {
         protected readonly ManualLogSource _log;
         protected ArchipelagoSession _session;
+        private readonly LinkPacketSubscription _packets = new LinkPacketSubscription();
         protected bool _isEnabled;
         protected int _connectionId;
         protected Harmony _harmony;
@@ -25,7 +26,25 @@ namespace Peak.AP
         protected abstract void ApplyHarmonyPatches();
         protected abstract void SetPatchInstance();
         protected abstract void ClearPatchInstance();
-        protected abstract void ApplyRingLinkEffect(int amount);
+        protected virtual void ApplyRingLinkEffect(int amount)
+        {
+            float change = amount / 100f;
+            foreach (var character in Character.AllCharacters)
+            {
+                if (character == null || !character.gameObject.activeInHierarchy || character.data.dead) continue;
+                var data = character.data;
+                if (change >= 0f)
+                {
+                    data.extraStamina = UnityEngine.Mathf.Clamp01(data.extraStamina + change);
+                }
+                else
+                {
+                    float fromExtra = UnityEngine.Mathf.Min(data.extraStamina, -change);
+                    data.extraStamina = UnityEngine.Mathf.Clamp01(data.extraStamina - fromExtra);
+                    data.currentStamina = UnityEngine.Mathf.Max(0f, data.currentStamina + (change + fromExtra));
+                }
+            }
+        }
 
         protected RingLinkServiceBase(ManualLogSource log, ArchipelagoNotificationManager notifications)
         {
@@ -34,25 +53,24 @@ namespace Peak.AP
             _notifications = notifications;
         }
 
-        protected static string FormatRingAmount(int amount)
-        {
-            return amount > 0 ? $"+{amount}" : $"{amount}";
-        }
-
         public void Initialize(ArchipelagoSession session, bool enabled)
         {
+            _packets.Clear();
             _session = session;
             _isEnabled = enabled;
 
             if (_isEnabled)
             {
-                _harmony = new Harmony(HarmonyId);
-                ApplyHarmonyPatches();
+                if (_harmony == null)
+                {
+                    _harmony = new Harmony(HarmonyId);
+                    ApplyHarmonyPatches();
+                }
                 SetPatchInstance();
 
                 if (_session != null)
                 {
-                    _session.Socket.PacketReceived += OnPacketReceived;
+                    _packets.Listen(session, Tag, HandleReceived);
                     _log.LogInfo($"[PeakPelago] {DisplayName} service initialized with session (Connection ID: {_connectionId})");
                 }
                 else
@@ -82,7 +100,6 @@ namespace Peak.AP
                         plugin.PhotonView.RPC(SendRpcName, Photon.Pun.RpcTarget.MasterClient, amount);
                         string ringType = amount > 0 ? "positive" : "negative";
                         _log.LogInfo($"[PeakPelago] Client forwarded {DisplayName} to host: {amount} rings ({ringType})");
-                        _notifications.ShowRingLinkNotification($"{Tag}: Sent {FormatRingAmount(amount)} ring(s)");
                     }
                 }
                 catch (Exception ex)
@@ -107,11 +124,7 @@ namespace Peak.AP
                     Data = ringLinkData
                 };
 
-                _session.Socket.SendPacket(bouncePacket);
-
-                string ringType = amount > 0 ? "positive" : "negative";
-                _log.LogInfo($"[PeakPelago] Sent {DisplayName}: {amount} rings ({ringType})");
-                _notifications.ShowRingLinkNotification($"{Tag}: Sent {FormatRingAmount(amount)} ring(s)");
+                PeakArchipelagoPlugin._instance.QueueLinkPacket(_session, bouncePacket, () => _notifications.ShowRingDelta(amount, true));
             }
             catch (Exception ex)
             {
@@ -119,27 +132,10 @@ namespace Peak.AP
             }
         }
 
-        private void OnPacketReceived(ArchipelagoPacketBase packet)
-        {
-            try
-            {
-                if (packet is BouncePacket bounce)
-                {
-                    if (bounce.Tags != null && bounce.Tags.Contains(Tag) && _isEnabled)
-                    {
-                        var data = bounce.Data;
-                        PeakArchipelagoPlugin._instance?.EnqueueMainThread(() => HandleReceived(data));
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                _log.LogError($"[PeakPelago] Error handling Ring Link packet: {ex.Message}");
-            }
-        }
 
         private void HandleReceived(Dictionary<string, JToken> data)
         {
+            if (!_isEnabled) return;
             try
             {
                 string currentScene = UnityEngine.SceneManagement.SceneManager.GetActiveScene().name;
@@ -161,10 +157,8 @@ namespace Peak.AP
                 if (data.ContainsKey("amount"))
                 {
                     int amount = data["amount"].ToObject<int>();
-                    string ringType = amount > 0 ? "positive" : "negative";
-                    _log.LogInfo($"[PeakPelago] {DisplayName} received: {amount} rings ({ringType})");
-                    _notifications.ShowRingLinkNotification($"{Tag}: {FormatRingAmount(amount)} ring(s)!");
                     ApplyRingLinkEffect(amount);
+                    _notifications.ShowRingDelta(amount, false);
                 }
             }
             catch (Exception ex)
@@ -175,14 +169,12 @@ namespace Peak.AP
 
         public void Cleanup()
         {
-            if (_session != null)
-            {
-                _session.Socket.PacketReceived -= OnPacketReceived;
-            }
+            _packets.Clear();
 
             if (_harmony != null)
             {
                 _harmony.UnpatchSelf();
+                _harmony = null;
             }
 
             ClearPatchInstance();
