@@ -23,9 +23,8 @@ On the Profile page of the Thunderstore Mod manager, click "Edit config" then cl
 
 Click the Run Modded button to launch PEAK.
 
-On the main menu, enter the server address, port, server password, and player slot name into the listed fields and click Connect.
+Start a new lobby and open the menu, you'll see an Archipelago button. Inside there you can enter the server address, port, server password, and player slot name into the listed fields and click Connect.
 
-After a successful connection, start a new lobby and begin playing.
 
 ## Credits
 
