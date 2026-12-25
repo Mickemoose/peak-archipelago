@@ -105,11 +105,11 @@ namespace Peak.AP
                 string currentScene = UnityEngine.SceneManagement.SceneManager.GetActiveScene().name;
                 if (!currentScene.StartsWith("Level_")) return;
 
-                // Don't process our own Breath Links
+                // Don't process our own Breath Links. The source can be a number or a player name.
                 if (data.ContainsKey("source"))
                 {
-                    int source = data["source"].ToObject<int>();
-                    if (source == _connectionId)
+                    string source = data["source"].ToString();
+                    if (source == _connectionId.ToString())
                     {
                         _log.LogDebug("[PeakPelago] Ignoring own Breath Link");
                         return;
